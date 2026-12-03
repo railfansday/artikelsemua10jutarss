@@ -1,0 +1,255 @@
+name: Generate Split RSS Lists (10M Target)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_count:
+        description: "Jumlah RSS baru yang ingin digenerate (default: 10000000)"
+        required: false
+        default: "10000000"
+      lines_per_file:
+        description: "Maksimal baris RSS per file (default: 500000)"
+        required: false
+        default: "500000"
+      append_to_existing:
+        description: "Lanjutkan dari file rss_list_*.txt yang sudah ada? (true/false)"
+        required: false
+        default: "true"
+
+permissions:
+  contents: write
+
+jobs:
+  write-to-rss-lists:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Generate Split RSS Files
+        env:
+          TARGET_COUNT: ${{ github.event.inputs.target_count || '10000000' }}
+          LINES_PER_FILE: ${{ github.event.inputs.lines_per_file || '500000' }}
+          APPEND_MODE: ${{ github.event.inputs.append_to_existing || 'true' }}
+        run: |
+          python - << 'EOF'
+          import os
+          import re
+          import glob
+          import json
+          import itertools
+          from urllib.parse import quote_plus
+
+          STATE_FILE = "rss_gen_state.json"
+          TARGET = max(1, int(os.environ.get("TARGET_COUNT", "10000000")))
+          MAX_LINES = max(10000, int(os.environ.get("LINES_PER_FILE", "500000")))
+          APPEND = os.environ.get("APPEND_MODE", "true").lower() == "true"
+
+          base_words = [
+              "ai", "tech", "crypto", "finance", "stock", "market", "health", "fitness",
+              "news", "world", "business", "startup", "cloud", "security", "cyber", "gaming",
+              "sports", "football", "soccer", "auto", "car", "ev", "energy", "climate",
+              "science", "space", "travel", "food", "recipe", "movie", "music", "design",
+              "marketing", "seo", "ecommerce", "law", "property", "education", "jobs", "career",
+              "apple", "google", "microsoft", "amazon", "meta", "nvidia", "tesla", "openai",
+              "linux", "python", "data", "analytics", "banking", "insurance", "retail", "media",
+              "hardware", "semiconductor", "robotics", "biotech", "fintech", "saas", "economy",
+              "software", "android", "ios", "windows", "mac", "laptop", "smartphone", "camera",
+              "battery", "solar", "nuclear", "aviation", "railway", "logistics", "supply chain",
+              "real estate", "mortgage", "tax", "inflation", "interest rate", "gold", "oil",
+              "agriculture", "farming", "nutrition", "mental health", "medicine", "vaccine",
+              "university", "research", "quantum", "blockchain", "defi", "web3", "database",
+              "devops", "kubernetes", "docker", "cybersecurity", "privacy", "regulation",
+              "streaming", "podcast", "books", "photography", "architecture", "interior",
+              "fashion", "luxury", "automotive", "motorcycle", "electric vehicle", "autonomous",
+              "semiconductors", "aerospace", "manufacturing", "telecommunications", "cyber defense",
+              "renewable", "hydrogen", "wind power", "geopolitics", "supply", "semicon", "chips",
+              "cloud computing", "machine learning", "deep learning", "cyber attack", "ransomware",
+              "venture capital", "private equity", "wall street", "nasdaq", "commodities", "forex",
+              "biotechnology", "genomics", "oncology", "cardiology", "longevity", "wellness",
+              "smart home", "wearables", "virtual reality", "augmented reality", "metaverse", "esports"
+          ]
+
+          modifiers = [
+              "guide", "review", "analysis", "report", "in depth", "explained",
+              "case study", "tutorial", "comparison", "overview", "trends", "forecast",
+              "research", "strategy", "deep dive", "lessons", "best practices", "2026",
+              "benchmark", "architecture", "roadmap", "impact", "outlook", "breakdown",
+              "handbook", "whitepaper", "insights", "perspectives", "future", "evolution",
+              "challenges", "opportunities", "regulation", "policy", "statistics", "data",
+              "study", "survey", "findings", "history", "timeline", "fundamentals",
+              "update", "latest", "breaking", "live", "daily", "weekly", "monthly", "annual",
+              "global", "market", "industry", "enterprise", "consumer", "developer", "technical",
+              "security", "privacy", "compliance", "pricing", "cost", "roi", "performance",
+              "optimization", "migration", "integration", "deployment", "scaling", "testing"
+          ]
+
+          locales = [
+              ("en-US", "US", "US:en"),
+              ("en-GB", "GB", "GB:en"),
+              ("en-CA", "CA", "CA:en"),
+              ("en-AU", "AU", "AU:en"),
+              ("en-IN", "IN", "IN:en"),
+              ("en-SG", "SG", "SG:en"),
+              ("id-ID", "ID", "ID:id"),
+          ]
+
+          def slug_sub(s):
+              return re.sub(r"[^a-zA-Z0-9]", "", s.lower())[:20] or "news"
+
+          def get_existing_part_files():
+              files = []
+              for f in glob.glob("rss_list_*.txt"):
+                  m = re.match(r"^rss_list_(\d+)\.txt$", f)
+                  if m:
+                      files.append((int(m.group(1)), f))
+              files.sort(key=lambda x: x[0])
+              return [f for _, f in files]
+
+          seen = set()
+          part_files = get_existing_part_files()
+
+          if not APPEND:
+              for f in part_files:
+                  os.remove(f)
+              part_files = []
+          else:
+              # Baca rss_list.txt lama (jika ada) & semua rss_list_*.txt ke memori seen agar tidak duplikat
+              files_to_read = (["rss_list.txt"] if os.path.exists("rss_list.txt") else []) + part_files
+              for fname in files_to_read:
+                  with open(fname, "r", encoding="utf-8-sig") as f:
+                      for line in f:
+                          u = line.strip()
+                          if u and not u.startswith("#"):
+                              seen.add(u)
+
+          state = {"phrase_offset": 0}
+          if APPEND and os.path.exists(STATE_FILE):
+              try:
+                  with open(STATE_FILE, "r", encoding="utf-8") as f:
+                      state = json.load(f)
+              except Exception:
+                  state = {"phrase_offset": 0}
+
+          all_phrases = []
+          if os.path.exists("keywords.txt"):
+              with open("keywords.txt", "r", encoding="utf-8-sig") as f:
+                  for line in f:
+                      k = line.strip()
+                      if k and not k.startswith("#"):
+                          all_phrases.append(k)
+
+          for w, m in itertools.product(base_words, modifiers):
+              all_phrases.append(f"{w} {m}")
+
+          for w1, w2 in itertools.product(base_words, base_words):
+              if w1 != w2:
+                  all_phrases.append(f"{w1} {w2}")
+
+          for w, m in itertools.product(base_words, modifiers):
+              all_phrases.append(f"{m} {w}")
+
+          # Kombinasi 3 kata diperluas agar cukup untuk >10 juta RSS unik
+          for w1, w2, m in itertools.product(base_words[:80], base_words[:80], modifiers[:35]):
+              if w1 != w2:
+                  all_phrases.append(f"{w1} {w2} {m}")
+
+          all_phrases = list(dict.fromkeys(all_phrases))
+          total_phrases = len(all_phrases)
+          offset = int(state.get("phrase_offset", 0)) % max(1, total_phrases)
+          rotated_phrases = all_phrases[offset:] + all_phrases[:offset]
+
+          def generate_urls(phrases_list):
+              for q in phrases_list:
+                  enc = quote_plus(q)
+                  for hl, gl, ceid in locales:
+                      yield f"https://news.google.com/rss/search?q={enc}&hl={hl}&gl={gl}&ceid={ceid}"
+                  yield f"https://www.bing.com/news/search?q={enc}&format=rss"
+                  yield f"https://www.reddit.com/search.rss?q={enc}&sort=new"
+                  sub = slug_sub(q)
+                  if len(sub) >= 3:
+                      yield f"https://www.reddit.com/r/{sub}/.rss"
+
+          # Tentukan file part aktif dan sisa kapasitas barisnya
+          if part_files:
+              last_file = part_files[-1]
+              current_part_num = int(re.search(r"(\d+)", last_file).group(1))
+              with open(last_file, "r", encoding="utf-8") as f:
+                  current_file_lines = sum(1 for _ in f)
+              if current_file_lines >= MAX_LINES:
+                  current_part_num += 1
+                  current_file_lines = 0
+          else:
+              current_part_num = 1
+              current_file_lines = 0
+
+          added = 0
+          consumed_phrases = 0
+          buf = []
+
+          def open_part(num):
+              return open(f"rss_list_{num}.txt", "a", encoding="utf-8")
+
+          out = open_part(current_part_num)
+
+          for q in rotated_phrases:
+              consumed_phrases += 1
+              for u in generate_urls([q]):
+                  if added >= TARGET:
+                      break
+                  if u in seen:
+                      continue
+                  seen.add(u)
+                  buf.append(u)
+                  added += 1
+                  current_file_lines += 1
+
+                  if len(buf) >= 10000:
+                      out.write("\n".join(buf) + "\n")
+                      buf.clear()
+
+                  if current_file_lines >= MAX_LINES:
+                      if buf:
+                          out.write("\n".join(buf) + "\n")
+                          buf.clear()
+                      out.close()
+                      current_part_num += 1
+                      current_file_lines = 0
+                      out = open_part(current_part_num)
+
+              if added >= TARGET:
+                  break
+
+          if buf:
+              out.write("\n".join(buf) + "\n")
+          out.close()
+
+          new_offset = (offset + consumed_phrases) % max(1, total_phrases)
+          with open(STATE_FILE, "w", encoding="utf-8") as f:
+              json.dump({
+                  "phrase_offset": new_offset,
+                  "total_phrases": total_phrases,
+                  "last_part_file": f"rss_list_{current_part_num}.txt",
+                  "total_unique_urls": len(seen)
+              }, f, indent=2)
+
+          print(f"[✓] Berhasil menulis {added} RSS baru (Total unik: {len(seen)}, file terakhir: rss_list_{current_part_num}.txt)")
+          EOF
+
+      - name: Commit Split RSS Files
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add rss_list_*.txt rss_gen_state.json
+          if ! git diff --cached --quiet; then
+            git commit -m "📡 Generate split RSS lists (rss_list_1..N)"
+            git pull --rebase origin main
+            git push origin main
+          fi
